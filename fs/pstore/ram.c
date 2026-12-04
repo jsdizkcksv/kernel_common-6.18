@@ -918,6 +918,13 @@ static void __init ramoops_register_dummy(void)
 {
 	struct ramoops_platform_data pdata;
 
+	/* If the DT describes a ramoops region, let the DT node drive the
+	 * configuration. Creating a dummy device from bootloader cmdline
+	 * parameters here would win the single-ramoops slot and ignore DT.
+	 */
+	if (of_find_compatible_node(NULL, NULL, "ramoops"))
+		return;
+
 	if (mem_name) {
 		phys_addr_t start;
 		phys_addr_t size;
