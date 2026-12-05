@@ -310,6 +310,37 @@ static size_t ramoops_write_kmsg_hdr(struct persistent_ram_zone *prz,
 	return len;
 }
 
+
+/*
+ * Ares: collapse repeated console lines (e.g. the unfettered DISP/DEVAPC
+ * error floods) so the 768 KiB ramoops console can hold far more than
+ * 768 KiB of真实日志.  Consecutive identical printk records are counted
+ * instead of being stored each time; a summary line is emitted when the
+ * stream changes or the counter saturates.  Output stays plain text, so
+ * the LK expdb dump is directly readable (no decoder needed).
+ */
+#define ARES_DEDUP_MAX		256	/* per-line buffer size */
+#define ARES_DEDUP_SATURATE	100000	/* cap the repeat counter */
+
+static char ares_dedup_last[ARES_DEDUP_MAX];
+static unsigned int ares_dedup_last_len;
+static unsigned int ares_dedup_repeat;
+static raw_spinlock_t ares_dedup_lock = __RAW_SPIN_LOCK_UNLOCKED(ares_dedup_lock);
+
+static void ares_dedup_flush(struct persistent_ram_zone *prz)
+{
+	char summary[64];
+	int n;
+
+	if (!ares_dedup_repeat)
+		return;
+	n = snprintf(summary, sizeof(summary),
+		     "[... repeated %u times]\n", ares_dedup_repeat);
+	if (n > 0)
+		persistent_ram_write(prz, summary, n);
+	ares_dedup_repeat = 0;
+}
+
 static int notrace ramoops_pstore_write(struct pstore_record *record)
 {
 	struct ramoops_context *cxt = record->psi->data;
@@ -317,8 +348,30 @@ static int notrace ramoops_pstore_write(struct pstore_record *record)
 	size_t size, hlen;
 
 	if (record->type == PSTORE_TYPE_CONSOLE) {
+		unsigned long flags;
+
 		if (!cxt->cprz)
 			return -ENOMEM;
+		raw_spin_lock_irqsave(&ares_dedup_lock, flags);
+		if (record->size == ares_dedup_last_len &&
+		    record->size <= ARES_DEDUP_MAX &&
+		    !memcmp(record->buf, ares_dedup_last, record->size)) {
+			if (ares_dedup_repeat < ARES_DEDUP_SATURATE)
+				ares_dedup_repeat++;
+			raw_spin_unlock_irqrestore(&ares_dedup_lock, flags);
+			return 0;
+		}
+		/* stream changed: flush the collapse summary first */
+		ares_dedup_flush(cxt->cprz);
+		if (record->size <= ARES_DEDUP_MAX) {
+			memcpy(ares_dedup_last, record->buf, record->size);
+			ares_dedup_last_len = record->size;
+			ares_dedup_repeat = 1;
+		} else {
+			ares_dedup_last_len = 0;
+			ares_dedup_repeat = 0;
+		}
+		raw_spin_unlock_irqrestore(&ares_dedup_lock, flags);
 		persistent_ram_write(cxt->cprz, record->buf, record->size);
 		return 0;
 	} else if (record->type == PSTORE_TYPE_FTRACE) {
