@@ -22,6 +22,9 @@
 #include <linux/of_address.h>
 #include <linux/mm.h>
 
+#include <linux/spinlock.h>
+#include <linux/vmalloc.h>
+#include <linux/zlib.h>
 #include "internal.h"
 #include "ram_internal.h"
 
@@ -311,6 +314,154 @@ static size_t ramoops_write_kmsg_hdr(struct persistent_ram_zone *prz,
 }
 
 
+
+/*
+ * Ares block-compressed console store.
+ *
+ * The console prz data area (768 KiB) is repurposed as a compressed log
+ * store so it can hold >2 MiB of raw console text.  Layout in
+ * ((unsigned char *)prz->vaddr + 12):
+ *
+ *   struct ares_zip_hdr {
+ *       u32 magic = 0x41525A50 ("ARZP"), version, block_size, max_blocks,
+ *           head (next write slot), wrap (has wrapped),
+ *           u32 off[N], len[N];   // offset/len of each compressed block
+ *   };
+ *   blocks[]: raw-deflate(block_size) payloads, tightly packed.
+ *
+ * Raw text is accumulated in a staging buffer; when it fills, one block
+ * is deflated into the next slot (overwriting the oldest on wrap).  LK
+ * dumps the whole region verbatim; a userspace script decodes it.
+ */
+#define ARES_ZIP_MAGIC		0x41525A50	/* "ARZP" */
+#define ARES_ZIP_VERSION	1
+#define ARES_ZIP_BLOCK_RAW	(16 * 1024)
+#define ARES_ZIP_MAX_BLOCKS	44
+#define ARES_ZIP_HDR_SIZE	sizeof(struct ares_zip_hdr)
+
+struct ares_zip_hdr {
+	u32 magic;
+	u32 version;
+	u32 block_size;
+	u32 max_blocks;
+	u32 head;
+	u32 wrap;
+	u32 block_cap;
+	u32 off[ARES_ZIP_MAX_BLOCKS];
+	u32 len[ARES_ZIP_MAX_BLOCKS];
+};
+
+static unsigned char *ares_zip_stage;	/* ARES_ZIP_BLOCK_RAW, preallocated */
+static size_t ares_zip_stage_len;
+static void *ares_zip_ws;		/* deflate workspace, preallocated */
+static raw_spinlock_t ares_zip_lock = __RAW_SPIN_LOCK_UNLOCKED(ares_zip_lock);
+
+static void ares_zip_flush(struct persistent_ram_zone *prz)
+{
+	struct ares_zip_hdr *hdr;
+	unsigned char *data, *dst;
+	struct z_stream_s zs;
+	unsigned int dst_off, cap;
+	int ret;
+
+	if (!prz || !prz->vaddr || !ares_zip_stage_len || !ares_zip_ws)
+		return;
+	hdr = (struct ares_zip_hdr *)((unsigned char *)prz->vaddr + 12);
+	if (hdr->magic != ARES_ZIP_MAGIC || hdr->version != ARES_ZIP_VERSION)
+		return;
+	data = (unsigned char *)((unsigned char *)prz->vaddr + 12);
+	dst_off = hdr->off[hdr->head];
+	cap = hdr->block_cap;
+	dst = data + dst_off;
+
+	memset(&zs, 0, sizeof(zs));
+	zs.next_in = (unsigned char *)ares_zip_stage;
+	zs.avail_in = ares_zip_stage_len;
+	zs.next_out = (unsigned char *)dst;
+	zs.avail_out = cap;
+	zs.workspace = ares_zip_ws;
+	ret = zlib_deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
+				-MAX_WBITS, DEF_MEM_LEVEL, Z_DEFAULT_STRATEGY);
+	if (ret != Z_OK)
+		return;
+	ret = zlib_deflate(&zs, Z_FINISH);
+	if (ret != Z_STREAM_END) {
+		zlib_deflateEnd(&zs);
+		return;
+	}
+	hdr->len[hdr->head] = zs.total_out;
+	zlib_deflateEnd(&zs);
+
+	hdr->head++;
+	if (hdr->head >= hdr->max_blocks) {
+		hdr->head = 0;
+		hdr->wrap = 1;
+	}
+	ares_zip_stage_len = 0;
+}
+
+/* called from ares_console_setup() once cprz is known */
+static void ares_zip_init(struct persistent_ram_zone *prz)
+{
+	struct ares_zip_hdr *hdr;
+	unsigned char *data;
+	size_t avail, per_block;
+	int i;
+
+	if (!prz || !prz->vaddr)
+		return;
+	ares_zip_stage = kmalloc(ARES_ZIP_BLOCK_RAW, GFP_KERNEL);
+	ares_zip_ws = vmalloc(zlib_deflate_workspacesize(MAX_WBITS,
+							 DEF_MEM_LEVEL));
+	if (!ares_zip_stage || !ares_zip_ws)
+		goto fail;
+	data = (unsigned char *)((unsigned char *)prz->vaddr + 12);
+	avail = prz->buffer_size - ARES_ZIP_HDR_SIZE;
+	per_block = avail / ARES_ZIP_MAX_BLOCKS;
+	if (per_block < 1024)
+		goto fail;
+	hdr = (struct ares_zip_hdr *)data;
+	/* fresh store on every boot */
+	hdr->magic = ARES_ZIP_MAGIC;
+	hdr->version = ARES_ZIP_VERSION;
+	hdr->block_size = ARES_ZIP_BLOCK_RAW;
+	hdr->max_blocks = ARES_ZIP_MAX_BLOCKS;
+	hdr->head = 0;
+	hdr->wrap = 0;
+	hdr->block_cap = per_block;
+	for (i = 0; i < ARES_ZIP_MAX_BLOCKS; i++) {
+		hdr->off[i] = ARES_ZIP_HDR_SIZE + i * per_block;
+		hdr->len[i] = 0;
+	}
+	ares_zip_stage_len = 0;
+	return;
+fail:
+	kfree(ares_zip_stage); ares_zip_stage = NULL;
+	vfree(ares_zip_ws); ares_zip_ws = NULL;
+}
+
+
+static void ares_zip_append(struct persistent_ram_zone *prz,
+			    const char *buf, unsigned int len)
+{
+	unsigned long flags;
+
+	if (!ares_zip_stage)
+		return;
+	raw_spin_lock_irqsave(&ares_zip_lock, flags);
+	while (len) {
+		unsigned int room = ARES_ZIP_BLOCK_RAW - ares_zip_stage_len;
+		unsigned int n = min(room, len);
+		memcpy(ares_zip_stage + ares_zip_stage_len, buf, n);
+		ares_zip_stage_len += n;
+		buf += n;
+		len -= n;
+		if (ares_zip_stage_len == ARES_ZIP_BLOCK_RAW)
+			ares_zip_flush(prz);
+	}
+	raw_spin_unlock_irqrestore(&ares_zip_lock, flags);
+}
+
 /*
  * Ares: collapse repeated console lines (e.g. the unfettered DISP/DEVAPC
  * error floods) so the 768 KiB ramoops console can hold far more than
@@ -337,7 +488,7 @@ static void ares_dedup_flush(struct persistent_ram_zone *prz)
 	n = snprintf(summary, sizeof(summary),
 		     "[... repeated %u times]\n", ares_dedup_repeat);
 	if (n > 0)
-		persistent_ram_write(prz, summary, n);
+		ares_zip_append(prz, summary, n);
 	ares_dedup_repeat = 0;
 }
 
@@ -372,7 +523,8 @@ static int notrace ramoops_pstore_write(struct pstore_record *record)
 			ares_dedup_repeat = 0;
 		}
 		raw_spin_unlock_irqrestore(&ares_dedup_lock, flags);
-		persistent_ram_write(cxt->cprz, record->buf, record->size);
+		/* Ares: feed into block-compressed store instead of raw ring */
+		ares_zip_append(cxt->cprz, record->buf, record->size);
 		return 0;
 	} else if (record->type == PSTORE_TYPE_FTRACE) {
 		int zonenum;
@@ -773,6 +925,8 @@ static int ramoops_parse_dt(struct platform_device *pdev,
 	return 0;
 }
 
+static void ares_zip_init(struct persistent_ram_zone *prz);
+
 static int ramoops_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -851,6 +1005,7 @@ static int ramoops_probe(struct platform_device *pdev)
 			       cxt->console_size, 0);
 	if (err)
 		goto fail_init;
+	ares_zip_init(cxt->cprz);
 
 	err = ramoops_init_prz("pmsg", dev, cxt, &cxt->mprz, &paddr,
 				cxt->pmsg_size, 0);
