@@ -936,7 +936,7 @@ static void __init ramoops_register_dummy(void)
 	if (mem_address == 0x48090000ULL && mem_size == 0xe0000UL) {
 		ramoops_console_size = 0xc0000UL;
 		ramoops_pmsg_size = 0x10000UL;
-		record_size = 0x10000UL;
+		record_size = 0x8000UL;   /* 32K: leaves room after 768K console + 64K pmsg */
 	}
 
 	if (mem_name) {
