@@ -925,6 +925,18 @@ static void __init ramoops_register_dummy(void)
 	if (of_find_compatible_node(NULL, NULL, "ramoops"))
 		return;
 
+	/*
+	 * Ares/K10: LK reserves and dumps exactly 0x48090000+0xe0000 on panic.
+	 * Its cmdline asks for only 256 KiB of console; widen to 768 KiB within
+	 * that same fixed region (768K console + 64K pmsg + 64K record = 896K).
+	 * Address and total size stay identical so LK dumps the right memory.
+	 */
+	if (mem_address == 0x48090000ULL && mem_size == 0xe0000UL) {
+		ramoops_console_size = 0xc0000UL;
+		ramoops_pmsg_size = 0x10000UL;
+		record_size = 0x10000UL;
+	}
+
 	if (mem_name) {
 		phys_addr_t start;
 		phys_addr_t size;
