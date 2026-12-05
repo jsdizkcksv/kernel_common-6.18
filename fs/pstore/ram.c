@@ -510,7 +510,9 @@ static ssize_t ares_zip_export(struct persistent_ram_zone *prz, char **out)
 	}
 	if (!total)
 		return 0;
-	buf = kvmalloc(total + 1, GFP_KERNEL);
+	/* Allocate for the DECOMPRESSED size, not the compressed total.
+	 * Each block inflates to up to block_size bytes. */
+	buf = kvmalloc((size_t)hdr->max_blocks * hdr->block_size + 1, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 
@@ -526,7 +528,8 @@ static ssize_t ares_zip_export(struct persistent_ram_zone *prz, char **out)
 		int rc;
 		if (!ln[idx])
 			continue;
-		rc = zlib_inflate_blob(buf + out_off, total - out_off,
+		rc = zlib_inflate_blob(buf + out_off,
+				       (size_t)hdr->max_blocks * hdr->block_size - out_off,
 				       data + off[idx], ln[idx]);
 		if (rc > 0)
 			out_off += rc;
