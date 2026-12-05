@@ -30,6 +30,8 @@
 
 #define RAMOOPS_KERNMSG_HDR "===="
 #define MIN_MEM_SIZE 4096UL
+/* Defined early for ramoops_get_next_prz() console check; see ares zip block below. */
+#define ARES_ZIP_MAGIC 0x41525A50 /* "ARZP" */
 
 static ulong record_size = MIN_MEM_SIZE;
 module_param(record_size, ulong, 0400);
@@ -140,6 +142,15 @@ ramoops_get_next_prz(struct persistent_ram_zone *przs[], int id,
 	if (prz->type == PSTORE_TYPE_DMESG)
 		persistent_ram_save_old(prz);
 
+	/* Ares console uses an ARZP store (old_size==0): let it through. */
+	if (prz->type == PSTORE_TYPE_CONSOLE) {
+		unsigned char *cdata = (unsigned char *)prz->vaddr + 12;
+		if (*(u32 *)cdata == ARES_ZIP_MAGIC) {
+			record->type = prz->type;
+			record->id = id;
+			return prz;
+		}
+	}
 	if (!persistent_ram_old_size(prz))
 		return NULL;
 
@@ -181,6 +192,8 @@ static bool prz_ok(struct persistent_ram_zone *prz)
 	return !!prz && !!(persistent_ram_old_size(prz) +
 			   persistent_ram_ecc_string(prz, NULL, 0));
 }
+
+static ssize_t ares_zip_export(struct persistent_ram_zone *prz, char **out);
 
 static ssize_t ramoops_pstore_read(struct pstore_record *record)
 {
@@ -271,6 +284,16 @@ static ssize_t ramoops_pstore_read(struct pstore_record *record)
 		goto out;
 	}
 
+	/* Ares: export ARZP console store as plain text into /sys/fs/pstore. */
+	if (prz == cxt->cprz) {
+		ssize_t ares_sz = ares_zip_export(prz, &record->buf);
+		if (ares_sz > 0) {
+			record->type = PSTORE_TYPE_CONSOLE;
+			record->compressed = false;
+			record->ecc_notice_size = 0;
+			return ares_sz;
+		}
+	}
 	size = persistent_ram_old_size(prz) - header_length;
 
 	/* ECC correction notice */
@@ -333,7 +356,6 @@ static size_t ramoops_write_kmsg_hdr(struct persistent_ram_zone *prz,
  * is deflated into the next slot (overwriting the oldest on wrap).  LK
  * dumps the whole region verbatim; a userspace script decodes it.
  */
-#define ARES_ZIP_MAGIC		0x41525A50	/* "ARZP" */
 #define ARES_ZIP_VERSION	1
 #define ARES_ZIP_BLOCK_RAW	(16 * 1024)
 #define ARES_ZIP_MAX_BLOCKS	44
@@ -421,7 +443,16 @@ static void ares_zip_init(struct persistent_ram_zone *prz)
 	if (per_block < 1024)
 		goto fail;
 	hdr = (struct ares_zip_hdr *)data;
-	/* fresh store on every boot */
+	/* Preserve a valid store written before a crash so pstore can export it. */
+	if (hdr->magic == ARES_ZIP_MAGIC &&
+	    hdr->version == ARES_ZIP_VERSION &&
+	    hdr->max_blocks == ARES_ZIP_MAX_BLOCKS) {
+		pr_info("ares zip: preserving %d blocks from previous boot (head=%d)\n",
+			hdr->max_blocks, hdr->head);
+		ares_zip_stage_len = 0;
+		return;
+	}
+	/* fresh store */
 	hdr->magic = ARES_ZIP_MAGIC;
 	hdr->version = ARES_ZIP_VERSION;
 	hdr->block_size = ARES_ZIP_BLOCK_RAW;
@@ -440,6 +471,64 @@ fail:
 	vfree(ares_zip_ws); ares_zip_ws = NULL;
 }
 
+
+
+/*
+ * Reassemble the ARZP store into plain text for pstore export.  Called
+ * from ramoops_pstore_read() when the console zone is read.  Returns the
+ * number of bytes placed in *out (buffer allocated here, caller kvfrees
+ * it), or 0 if the store is not a valid ARZP.
+ */
+static ssize_t ares_zip_export(struct persistent_ram_zone *prz, char **out)
+{
+	struct ares_zip_hdr *hdr;
+	unsigned char *data;
+	u32 off[ARES_ZIP_MAX_BLOCKS], ln[ARES_ZIP_MAX_BLOCKS];
+	size_t total = 0, out_off = 0;
+	char *buf;
+	int i, order[ARES_ZIP_MAX_BLOCKS], n = 0;
+
+	if (!prz || !prz->vaddr)
+		return 0;
+	data = (unsigned char *)prz->vaddr + 12;
+	hdr = (struct ares_zip_hdr *)data;
+	if (hdr->magic != ARES_ZIP_MAGIC || hdr->version != ARES_ZIP_VERSION ||
+	    hdr->max_blocks > ARES_ZIP_MAX_BLOCKS)
+		return 0;
+
+	/* copy arrays: header may be in iomem, avoid direct struct reads later */
+	for (i = 0; i < hdr->max_blocks; i++) {
+		off[i] = hdr->off[i];
+		ln[i] = hdr->len[i];
+		total += ln[i];
+	}
+	if (!total)
+		return 0;
+	buf = kvmalloc(total + 1, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	/* write order: oldest first */
+	if (hdr->wrap) {
+		for (i = hdr->head; i < hdr->max_blocks; i++) order[n++] = i;
+		for (i = 0; i < hdr->head; i++) order[n++] = i;
+	} else {
+		for (i = 0; i < hdr->head; i++) order[n++] = i;
+	}
+	for (i = 0; i < n; i++) {
+		int idx = order[i];
+		int rc;
+		if (!ln[idx])
+			continue;
+		rc = zlib_inflate_blob(buf + out_off, total - out_off,
+				       data + off[idx], ln[idx]);
+		if (rc > 0)
+			out_off += rc;
+	}
+	buf[out_off] = '\0';
+	*out = buf;
+	return out_off;
+}
 
 static void ares_zip_append(struct persistent_ram_zone *prz,
 			    const char *buf, unsigned int len)
