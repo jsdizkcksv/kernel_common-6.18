@@ -189,6 +189,12 @@ static int ramoops_read_kmsg_hdr(char *buffer, struct timespec64 *time,
 
 static bool prz_ok(struct persistent_ram_zone *prz)
 {
+	/* Ares ARZP console store has no old_log; treat it as valid. */
+	if (prz && prz->vaddr) {
+		unsigned char *cdata = (unsigned char *)prz->vaddr + 12;
+		if (*(u32 *)cdata == ARES_ZIP_MAGIC)
+			return true;
+	}
 	return !!prz && !!(persistent_ram_old_size(prz) +
 			   persistent_ram_ecc_string(prz, NULL, 0));
 }
