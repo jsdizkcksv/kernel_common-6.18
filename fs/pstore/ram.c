@@ -25,6 +25,7 @@
 #include <linux/spinlock.h>
 #include <linux/vmalloc.h>
 #include <linux/zlib.h>
+#include <linux/panic.h>
 #include "internal.h"
 #include "ram_internal.h"
 
@@ -383,6 +384,7 @@ static unsigned char *ares_zip_stage;	/* ARES_ZIP_BLOCK_RAW, preallocated */
 static size_t ares_zip_stage_len;
 static void *ares_zip_ws;		/* deflate workspace, preallocated */
 static raw_spinlock_t ares_zip_lock = __RAW_SPIN_LOCK_UNLOCKED(ares_zip_lock);
+static bool ares_panic_flush_done;	/* force-flushed staging on panic */
 
 static void ares_zip_flush(struct persistent_ram_zone *prz)
 {
@@ -543,6 +545,8 @@ static void ares_zip_append(struct persistent_ram_zone *prz,
 			    const char *buf, unsigned int len)
 {
 	unsigned long flags;
+	const char *buf_orig = buf;
+	unsigned int len_orig = len;
 
 	if (!ares_zip_stage)
 		return;
@@ -556,6 +560,27 @@ static void ares_zip_append(struct persistent_ram_zone *prz,
 		len -= n;
 		if (ares_zip_stage_len == ARES_ZIP_BLOCK_RAW)
 			ares_zip_flush(prz);
+	}
+	/* Ares: on panic, flush the partial staging buffer immediately so the
+	 * "Kernel panic - not syncing" line and the crash tail are not lost
+	 * waiting for a full 16 KiB block.  Also detect the marker directly as
+	 * a fallback in case the panic flag is set slightly later. */
+	if (!ares_panic_flush_done) {
+		bool in_panic = oops_in_progress || panic_in_progress();
+		bool has_marker = false;
+		if (len_orig >= 12) {
+			unsigned int k;
+			for (k = 0; k + 12 <= len_orig; k++) {
+				if (!memcmp(buf_orig + k, "Kernel panic", 12)) {
+					has_marker = true;
+					break;
+				}
+			}
+		}
+		if (in_panic || has_marker) {
+			ares_panic_flush_done = true;
+			ares_zip_flush(prz);
+		}
 	}
 	raw_spin_unlock_irqrestore(&ares_zip_lock, flags);
 }
